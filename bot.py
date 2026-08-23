@@ -8,7 +8,7 @@ from telebot import types
 TOKEN = "8948997443:AAHZIeUWv8IgL5kw6LYeUXvm9QsshrHEF8w"
 bot = telebot.TeleBot(TOKEN)
 
-# معرف الأدمن الخاص بك الرسمي
+# معرف الأدمن الخاص بك
 ADMIN_ID = 627178836
 
 # بيانات FazerCards API
@@ -20,7 +20,7 @@ headers = {
     "Content-Type": "application/json"
 }
 
-PROFIT_MARGIN = 1.07  # هامش الربح 7%
+PROFIT_MARGIN = 1.05  # نسبة الأرباح 5%
 
 # إعداد قاعدة البيانات المحلية لحفظ رصيد العملاء
 def init_db():
@@ -64,13 +64,13 @@ def send_welcome(message):
 
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
-        types.InlineKeyboardButton("🛒 تصفح المنتجات والألعاب", callback_data="shop_categories"),
+        types.InlineKeyboardButton("🛒 تصفح الألعاب والبطاقات", callback_data="show_items"),
         types.InlineKeyboardButton("💰 رصيدي والمحفظة", callback_data="wallet"),
         types.InlineKeyboardButton("💳 طرق شحن الرصيد", callback_data="recharge")
     )
     welcome_text = (
         f"مرحباً بك يا {message.from_user.first_name} في متجر **NoxCoins** للشحن الفوري! 🎮✨\n\n"
-        "متجرنا يدعم الشحن والتسليم الآلي الفوري للمنتجات الرقمية."
+        "متجرنا موصول تلقائياً بـ FazerCards لتوفير أحدث المنتجات.\nاختر من القائمة أدناه:"
     )
     bot.send_message(message.chat.id, welcome_text, reply_markup=markup, parse_mode="Markdown")
 
@@ -98,35 +98,40 @@ def add_balance(message):
 def callback_query(call):
     user_id = call.from_user.id
     
-    if call.data == "shop_categories":
-        markup = types.InlineKeyboardMarkup(row_width=1)
-        markup.add(
-            types.InlineKeyboardButton("🎁 بطاقات الهدايا (Gift Cards)", callback_data="show_items"),
-            types.InlineKeyboardButton("⚡ شحن الألعاب (Top-up)", callback_data="show_items"),
-            types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main")
-        )
-        bot.edit_message_text("🛒 **اختر القسم المطلوب:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        
-    elif call.data == "show_items":
+    if call.data == "shop_categories" or call.data == "show_items":
         try:
-            response = requests.get(f"{FAZER_API_URL}/gift-cards", headers=headers, timeout=10)
+            # محاولة جلب المنتجات من المسار الأساسي للمتجر/المنتجات في الـ API
+            response = requests.get(f"{FAZER_API_URL}/products", headers=headers, timeout=10)
+            if response.status_code != 200:
+                response = requests.get(f"{FAZER_API_URL}/gift-cards", headers=headers, timeout=10)
+                
             if response.status_code == 200:
                 data = response.json()
                 items = data.get('data', []) if isinstance(data, dict) else data
                 markup = types.InlineKeyboardMarkup(row_width=1)
+                
                 if items and isinstance(items, list):
-                    for p in items[:8]:
+                    for p in items[:10]: # عرض أول 10 منتجات لتجنب الازدحام
                         p_name = p.get('name', 'منتج رقمي')
                         base_price = float(p.get('price', 1.0))
                         final_price = round(base_price * PROFIT_MARGIN, 2)
                         p_id = p.get('id')
                         markup.add(types.InlineKeyboardButton(f"{p_name} — ${final_price}", callback_data=f"buy_{p_id}_{final_price}"))
-                markup.add(types.InlineKeyboardButton("🔙 عودة للأقسام", callback_data="shop_categories"))
-                bot.edit_message_text("📦 **اختر المنتج لإتمامه فوراً:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
+                else:
+                    markup.add(types.InlineKeyboardButton("🔄 عودة للقائمة الرئيسية", callback_data="main"))
+                    bot.edit_message_text("⚠️ عذراً، لا توجد منتجات متاحة حالياً في الموزع.", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
+                    return
+
+                markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
+                bot.edit_message_text("📦 **اختر اللعبة أو المنتج للشراء الفوري (شامل 5% أرباح):**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
             else:
-                bot.answer_callback_query(call.id, "جاري تحديث المنتجات، حاول لاحقاً.")
-        except:
-            bot.answer_callback_query(call.id, "حدث خطأ في الاتصال.", show_alert=True)
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
+                bot.edit_message_text("⚠️ عذراً، لم نتمكن من جلب المنتجات من المصدر حالياً. حاول لاحقاً.", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
+        except Exception as e:
+            markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
+            bot.edit_message_text("❌ حدث خطأ في الاتصال بالسيرفر.", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
             
     elif call.data.startswith("buy_"):
         parts = call.data.split("_")
@@ -172,7 +177,7 @@ def callback_query(call):
     elif call.data == "main":
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton("🛒 تصفح المنتجات والألعاب", callback_data="shop_categories"),
+            types.InlineKeyboardButton("🛒 تصفح الألعاب والبطاقات", callback_data="show_items"),
             types.InlineKeyboardButton("💰 رصيدي والمحفظة", callback_data="wallet"),
             types.InlineKeyboardButton("💳 طرق شحن الرصيد", callback_data="recharge")
         )
