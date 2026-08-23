@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import requests
 import telebot
 from telebot import types
@@ -7,78 +8,175 @@ from telebot import types
 TOKEN = "8948997443:AAHZIeUWv8IgL5kw6LYeUXvm9QsshrHEF8w"
 bot = telebot.TeleBot(TOKEN)
 
+# معرف الأدمن الخاص بك الرسمي
+ADMIN_ID = 627178836
+
 # بيانات FazerCards API
 FAZER_API_KEY = "fc_9b21ef7ed5a0081273d3c777"
-FAZER_API_URL = "https://reseller.fazercards.com/api"
+FAZER_API_URL = "https://api.fzr.cards/api/v2"
 
 headers = {
     "Authorization": f"Bearer {FAZER_API_KEY}",
     "Content-Type": "application/json"
 }
 
-PROFIT_MARGIN = 1.07  # نسبة الربح 7%
+PROFIT_MARGIN = 1.07  # هامش الربح 7%
 
-# أمر البدء /start
+# إعداد قاعدة البيانات المحلية لحفظ رصيد العملاء
+def init_db():
+    conn = sqlite3.connect('noxcoins.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0.0
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+def get_user_balance(user_id):
+    conn = sqlite3.connect('noxcoins.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT balance FROM users WHERE user_id = ?', (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else 0.0
+
+def update_user_balance(user_id, amount):
+    conn = sqlite3.connect('noxcoins.db')
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0.0)', (user_id,))
+    cursor.execute('UPDATE users SET balance = balance + ? WHERE user_id = ?', (amount, user_id))
+    conn.commit()
+    conn.close()
+
+# أمر بدء البوت /start
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
+    conn = sqlite3.connect('noxcoins.db')
+    cursor = conn.cursor()
+    cursor.execute('INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0.0)', (message.from_user.id,))
+    conn.commit()
+    conn.close()
+
     markup = types.InlineKeyboardMarkup(row_width=1)
-    item_shop = types.InlineKeyboardButton("🛒 تصفح الألعاب والبطاقات", callback_data="shop")
-    item_wallet = types.InlineKeyboardButton("💰 رصيدي والمحفظة", callback_data="wallet")
-    item_recharge = types.InlineKeyboardButton("💳 طرق شحن الرصيد", callback_data="recharge")
-    markup.add(item_shop, item_wallet, item_recharge)
-    
+    markup.add(
+        types.InlineKeyboardButton("🛒 تصفح المنتجات والألعاب", callback_data="shop_categories"),
+        types.InlineKeyboardButton("💰 رصيدي والمحفظة", callback_data="wallet"),
+        types.InlineKeyboardButton("💳 طرق شحن الرصيد", callback_data="recharge")
+    )
     welcome_text = (
         f"مرحباً بك يا {message.from_user.first_name} في متجر **NoxCoins** للشحن الفوري! 🎮✨\n\n"
-        "متجرنا موصول تلقائياً بـ FazerCards لتوفير أحدث المنتجات. اختر من القائمة أدناه:"
+        "متجرنا يدعم الشحن والتسليم الآلي الفوري للمنتجات الرقمية."
     )
     bot.send_message(message.chat.id, welcome_text, reply_markup=markup, parse_mode="Markdown")
 
-# التعامل مع الأزرار التفاعلية
+# أمر المدير لشحن رصيد العميل: /add المعرف المبلغ (مثال: /add 627178836 50)
+@bot.message_handler(commands=['add'])
+def add_balance(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "عذراً، هذا الأمر مخصص للإدارة فقط.")
+        return
+    try:
+        parts = message.text.split()
+        target_user_id = int(parts[1])
+        amount = float(parts[2])
+        update_user_balance(target_user_id, amount)
+        new_bal = get_user_balance(target_user_id)
+        bot.reply_to(message, f"تم بنجاح! تم إضافة {amount}$ للمستخدم `{target_user_id}`.\nرصيده الحالي: {new_bal}$", parse_mode="Markdown")
+        try:
+            bot.send_message(target_user_id, f"🎉 تم شحن محفظتك بمبلغ **${amount}** بنجاح!\nرصيدك الحالي الآن: **${new_bal}**", parse_mode="Markdown")
+        except:
+            pass
+    except Exception as e:
+        bot.reply_to(message, "خطأ في الصيغة. استخدم الأمر هكذا:\n`/add معرف_المستخدم المبلغ`", parse_mode="Markdown")
+
 @bot.callback_query_handler(func=lambda call: True)
 def callback_query(call):
-    if call.data == "shop":
+    user_id = call.from_user.id
+    
+    if call.data == "shop_categories":
+        markup = types.InlineKeyboardMarkup(row_width=1)
+        markup.add(
+            types.InlineKeyboardButton("🎁 بطاقات الهدايا (Gift Cards)", callback_data="show_items"),
+            types.InlineKeyboardButton("⚡ شحن الألعاب (Top-up)", callback_data="show_items"),
+            types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main")
+        )
+        bot.edit_message_text("🛒 **اختر القسم المطلوب:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
+        
+    elif call.data == "show_items":
         try:
-            response = requests.get(f"{FAZER_API_URL}/products", headers=headers, timeout=10)
+            response = requests.get(f"{FAZER_API_URL}/gift-cards", headers=headers, timeout=10)
             if response.status_code == 200:
-                products = response.json()
+                data = response.json()
+                items = data.get('data', []) if isinstance(data, dict) else data
                 markup = types.InlineKeyboardMarkup(row_width=1)
-                if products and isinstance(products, list):
-                    for p in products[:10]:
-                        p_name = p.get('name', 'منتج')
-                        base_price = float(p.get('price', 0))
+                if items and isinstance(items, list):
+                    for p in items[:8]:
+                        p_name = p.get('name', 'منتج رقمي')
+                        base_price = float(p.get('price', 1.0))
                         final_price = round(base_price * PROFIT_MARGIN, 2)
                         p_id = p.get('id')
-                        markup.add(types.InlineKeyboardButton(f"{p_name} — ${final_price}", callback_data=f"buy_{p_id}"))
-                markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
-                bot.edit_message_text("🎮 **اختر المنتج المطلوب:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
+                        markup.add(types.InlineKeyboardButton(f"{p_name} — ${final_price}", callback_data=f"buy_{p_id}_{final_price}"))
+                markup.add(types.InlineKeyboardButton("🔙 عودة للأقسام", callback_data="shop_categories"))
+                bot.edit_message_text("📦 **اختر المنتج لإتمامه فوراً:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
             else:
-                bot.answer_callback_query(call.id, "عذراً، جاري تحديث المنتجات، حاول لاحقاً.")
-        except Exception:
-            bot.answer_callback_query(call.id, "حدث خطأ في الاتصال بالموزع.", show_alert=True)
+                bot.answer_callback_query(call.id, "جاري تحديث المنتجات، حاول لاحقاً.")
+        except:
+            bot.answer_callback_query(call.id, "حدث خطأ في الاتصال.", show_alert=True)
             
+    elif call.data.startswith("buy_"):
+        parts = call.data.split("_")
+        p_id = parts[1]
+        price = float(parts[2])
+        
+        current_bal = get_user_balance(user_id)
+        
+        if current_bal < price:
+            bot.answer_callback_query(call.id, f"❌ رصيدك غير كافٍ!\nرصيدك: ${current_bal} | السعر: ${price}", show_alert=True)
+        else:
+            update_user_balance(user_id, -price)
+            try:
+                order_payload = {"product_id": p_id, "quantity": 1}
+                order_res = requests.post(f"{FAZER_API_URL}/orders", json=order_payload, headers=headers, timeout=15)
+                
+                if order_res.status_code in [200, 201]:
+                    order_data = order_res.json()
+                    code_result = order_data.get('code') or order_data.get('serial') or order_data.get('details', 'تم الطلب بنجاح!')
+                    
+                    success_msg = f"✅ **تم الشراء بنجاح وتسليم الطلب آلياً!**\n\n🔑 **بيانات الكود / الطلب:**\n`{code_result}`"
+                    bot.edit_message_text(success_msg, call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+                else:
+                    update_user_balance(user_id, price)
+                    bot.answer_callback_query(call.id, "عذراً حدث خطأ مؤقت، تم إعادة المبلغ لمحفظتك.", show_alert=True)
+            except:
+                update_user_balance(user_id, price)
+                bot.answer_callback_query(call.id, "خطأ بالاتصال، تم استرجاع رصيدك.", show_alert=True)
+                
     elif call.data == "wallet":
+        bal = get_user_balance(user_id)
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
-        wallet_text = "💰 **محفظتك الشخصية:**\n\n• رصيدك الحالي: **$0.00**\n• العملة: **USD**"
+        wallet_text = f"💰 **محفظتك الشخصية:**\n\n• رصيدك الحالي: **${bal:.2f}**\n• العملة: **USD**"
         bot.edit_message_text(wallet_text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
         
     elif call.data == "recharge":
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔙 القائمة الرئيسية", callback_data="main"))
-        recharge_text = "💳 **شحن الرصيد:**\n\nلإضافة رصيد، يرجى التحويل والتواصل مع الدعم الفني لإضافته لحسابك."
+        recharge_text = "💳 **طرق شحن الرصيد:**\n\nتحويل المبلغ ثم أرسل إيصال التحويل للإدارة (@Remas999s) ليتم شحن رصيدك في ثوانٍ."
         bot.edit_message_text(recharge_text, call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
         
     elif call.data == "main":
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton("🛒 تصفح الألعاب والبطاقات", callback_data="shop"),
+            types.InlineKeyboardButton("🛒 تصفح المنتجات والألعاب", callback_data="shop_categories"),
             types.InlineKeyboardButton("💰 رصيدي والمحفظة", callback_data="wallet"),
             types.InlineKeyboardButton("💳 طرق شحن الرصيد", callback_data="recharge")
         )
-        bot.edit_message_text("🎮 **القائمة الرئيسية:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
-        
-    elif call.data.startswith("buy_"):
-        bot.answer_callback_query(call.id, "عذراً، رصيد محفظتك غير كافٍ. يرجى شحن رصيدك أولاً!", show_alert=True)
+        bot.edit_message_text("🎮 **القائمة الرئيسية لمتجر NoxCoins:**", call.message.chat.id, call.message.message_id, reply_markup=markup, parse_mode="Markdown")
 
-print("Bot is running...")
+print("Bot is running fully automated...")
 bot.infinity_polling()
